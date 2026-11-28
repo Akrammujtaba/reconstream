@@ -48,3 +48,50 @@ def test_settings_from_env_reads_refund_tolerance(monkeypatch):
     assert Settings.from_env().refund_tolerance_cents == 1
     monkeypatch.delenv("RECON_REFUND_TOLERANCE_CENTS")
     assert Settings.from_env().refund_tolerance_cents == 0
+
+
+# (env var, lowest allowed value). One row per numeric setting, so adding a setting
+# without a bound shows up as a missing row in review.
+NUMERIC_SETTINGS = [
+    ("RECON_SLA_MINUTES", 1),
+    ("RECON_ALLOWED_LATENESS_SECONDS", 0),
+    ("RECON_HORIZON_MINUTES", 1),
+    ("STREAM_TRIGGER_SECONDS", 1),
+    ("STREAM_MAX_OFFSETS_PER_TRIGGER", 1),
+    ("STREAM_COMPACT_EVERY_BATCHES", 0),
+    ("COMPACT_DELETE_FILE_THRESHOLD", 0),
+]
+
+
+@pytest.mark.parametrize(("name", "minimum"), NUMERIC_SETTINGS)
+def test_numeric_setting_below_minimum_fails_at_startup(monkeypatch, name, minimum):
+    monkeypatch.setenv(name, str(minimum - 1))
+    with pytest.raises(ValueError, match=rf"bad {name}=.*must be >= {minimum}"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(("name", "minimum"), NUMERIC_SETTINGS)
+def test_numeric_setting_at_minimum_is_accepted(monkeypatch, name, minimum):
+    monkeypatch.setenv(name, str(minimum))
+    Settings.from_env()  # the boundary itself is a legal value (e.g. 0 disables compaction)
+
+
+@pytest.mark.parametrize(("name", "minimum"), NUMERIC_SETTINGS)
+@pytest.mark.parametrize("raw", ["", "2.5", "ten"])
+def test_numeric_setting_that_is_not_a_whole_number_fails(monkeypatch, name, minimum, raw):
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match=rf"bad {name}=.*whole number"):
+        Settings.from_env()
+
+
+def test_defaults_pass_validation(monkeypatch):
+    for name, _ in NUMERIC_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    s = Settings.from_env()
+    assert (s.sla_minutes, s.allowed_lateness_seconds, s.horizon_minutes) == (2, 30, 360)
+    assert s.compact_every_batches == 40 and s.compact_delete_file_threshold == 20
+
+
+def test_whitespace_around_a_numeric_setting_is_tolerated(monkeypatch):
+    monkeypatch.setenv("RECON_SLA_MINUTES", " 5 ")
+    assert Settings.from_env().sla_minutes == 5

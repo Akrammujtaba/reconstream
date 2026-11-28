@@ -11,6 +11,26 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name, default)
 
 
+def env_int(name: str, default: str, *, minimum: int) -> int:
+    """Read a whole-number env var and fail at startup if it is malformed or below `minimum`.
+
+    A bare int() lets dangerous values through: RECON_SLA_MINUTES=0 makes every
+    confirmed booking a MISSING_PAYMENT on the next batch, and a negative
+    RECON_ALLOWED_LATENESS_SECONDS moves the watermark ahead of the data, so
+    timeouts fire before late events can land. Neither crashes; both just
+    produce wrong exceptions. Refusing to start is cheaper than a page storm,
+    and the message names the variable so the fix is obvious.
+    """
+    raw = _env(name, default).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"bad {name}={raw!r}: expected a whole number") from None
+    if value < minimum:
+        raise ValueError(f"bad {name}={raw!r}: must be >= {minimum}")
+    return value
+
+
 def parse_sla_overrides(raw: str) -> dict[str, int]:
     """Parse per-currency SLA overrides such as "INR=5,EUR=3" into {"INR": 5, "EUR": 3}.
 
@@ -89,13 +109,16 @@ class Settings:
             alerts_topic=_env("ALERTS_TOPIC", "recon.alerts"),
             catalog=_env("ICEBERG_CATALOG", "lake"),
             checkpoint_dir=_env("CHECKPOINT_DIR", "/checkpoints/reconstream"),
-            sla_minutes=int(_env("RECON_SLA_MINUTES", "2")),
-            allowed_lateness_seconds=int(_env("RECON_ALLOWED_LATENESS_SECONDS", "30")),
-            horizon_minutes=int(_env("RECON_HORIZON_MINUTES", "360")),
-            trigger_seconds=int(_env("STREAM_TRIGGER_SECONDS", "15")),
-            max_offsets_per_trigger=int(_env("STREAM_MAX_OFFSETS_PER_TRIGGER", "20000")),
+            sla_minutes=env_int("RECON_SLA_MINUTES", "2", minimum=1),
+            # 0 is allowed (no grace for late events); negative would run ahead of the data.
+            allowed_lateness_seconds=env_int("RECON_ALLOWED_LATENESS_SECONDS", "30", minimum=0),
+            # 0 would mean a restarted stream re-checks no deadlines at all.
+            horizon_minutes=env_int("RECON_HORIZON_MINUTES", "360", minimum=1),
+            # 0 would run batches back to back, each one an Iceberg commit full of tiny files.
+            trigger_seconds=env_int("STREAM_TRIGGER_SECONDS", "15", minimum=1),
+            max_offsets_per_trigger=env_int("STREAM_MAX_OFFSETS_PER_TRIGGER", "20000", minimum=1),
             # Compact silver/gold every N non-empty batches (0 disables; nightly job still runs).
-            compact_every_batches=int(_env("STREAM_COMPACT_EVERY_BATCHES", "40")),
+            compact_every_batches=env_int("STREAM_COMPACT_EVERY_BATCHES", "40", minimum=0),
             pushgateway=os.environ.get("PUSHGATEWAY_URL") or None,
             slack_webhook_url=os.environ.get("SLACK_WEBHOOK_URL") or None,
             sla_minutes_by_currency=parse_sla_overrides(_env("RECON_SLA_MINUTES_BY_CURRENCY", "")),
@@ -103,7 +126,7 @@ class Settings:
             # has to open all of them, so delete files are what actually slows the stream.
             # 20 is a starting point, not a tuned value; the batch count above stays as a
             # fallback for tables that only grow data files (bronze, insert-only payments).
-            compact_delete_file_threshold=int(_env("COMPACT_DELETE_FILE_THRESHOLD", "20")),
+            compact_delete_file_threshold=env_int("COMPACT_DELETE_FILE_THRESHOLD", "20", minimum=0),
             # Default 0 keeps the exact-match rule; set to 1 to absorb rounding on partial refunds.
             refund_tolerance_cents=parse_refund_tolerance(_env("RECON_REFUND_TOLERANCE_CENTS", "0")),
         )
