@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Akrammujtaba/reconstream/blob/main/docs/alert.schema.json",
+  "title": "recon.alerts message value",
+  "description": "One new or re-opened reconciliation exception. The Kafka key is booking_id. Every field is always present; a field that does not apply is null, not missing. tests/test_alert_schema.py checks real alert_messages output against this file.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "exception_id",
+    "booking_id",
+    "exception_type",
+    "expected_amount_cents",
+    "actual_amount_cents",
+    "amount_at_risk_cents",
+    "booking_currency",
+    "payment_currency",
+    "payment_ids",
+    "due_at",
+    "severity",
+    "evaluated_at",
+    "detected_by"
+  ],
+  "properties": {
+    "exception_id": {
+      "description": "sha256 of booking_id|exception_type. Stable, so a re-opened exception keeps its id.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "booking_id": {
+      "description": "Booking the exception is about. For ORPHAN_PAYMENT, the booking_id the payment named, which does not exist.",
+      "type": "string",
+      "minLength": 1
+    },
+    "exception_type": {
+      "description": "MISSING_PAYMENT, DUPLICATE_CHARGE, AMOUNT_MISMATCH, CURRENCY_MISMATCH, REFUND_MISMATCH or ORPHAN_PAYMENT today. Left open on purpose: a new type should reach consumers (with severity unknown) rather than fail validation.",
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_amount_cents": {
+      "description": "What should have moved, in minor units. Booking total, or the captured amount for REFUND_MISMATCH, or 0 for ORPHAN_PAYMENT.",
+      "type": "integer"
+    },
+    "actual_amount_cents": {
+      "description": "What did move, in minor units.",
+      "type": "integer"
+    },
+    "amount_at_risk_cents": {
+      "description": "Money a human may need to chase, in minor units.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "booking_currency": {
+      "description": "Null for ORPHAN_PAYMENT, which has no booking.",
+      "type": ["string", "null"]
+    },
+    "payment_currency": {
+      "description": "Null for MISSING_PAYMENT, which has no capture.",
+      "type": ["string", "null"]
+    },
+    "payment_ids": {
+      "description": "Comma-separated, sorted capture payment_ids. Empty string when there is no capture.",
+      "type": "string"
+    },
+    "due_at": {
+      "description": "When the problem became true or the SLA ran out, UTC.",
+      "$ref": "#/$defs/timestamp"
+    },
+    "severity": {
+      "description": "From dbt/seeds/reference/exception_types.csv. unknown only for a type with no mapping yet.",
+      "enum": ["critical", "high", "medium", "unknown"]
+    },
+    "evaluated_at": {
+      "description": "Wall-clock time of the batch that raised the alert, UTC.",
+      "$ref": "#/$defs/timestamp"
+    },
+    "detected_by": {
+      "description": "stream for the streaming job, batch for the Airflow re-check.",
+      "enum": ["stream", "batch"]
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    }
+  }
+}

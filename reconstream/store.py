@@ -47,10 +47,15 @@ def alert_messages(alerts: DataFrame) -> DataFrame:
     Keyed by booking_id so every alert for one booking lands on the same partition,
     in order. Severity rides along in the payload so a consumer (pager, Slack
     router) can decide who to wake without reading the dbt seed itself.
+
+    `to_json` drops null fields by default, so a MISSING_PAYMENT alert would arrive
+    without `payment_currency` and an ORPHAN_PAYMENT without `booking_currency`.
+    Keeping nulls gives every message the same keys, which is what
+    docs/alert.schema.json promises consumers.
     """
     return alerts.withColumn("severity", severity_column(F.col("exception_type"))).select(
         F.col("booking_id").alias("key"),
-        F.to_json(F.struct(*ALERT_COLUMNS)).alias("value"),
+        F.to_json(F.struct(*ALERT_COLUMNS), {"ignoreNullFields": "false"}).alias("value"),
     )
 
 
