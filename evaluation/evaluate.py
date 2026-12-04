@@ -8,6 +8,7 @@ gold.recon_exceptions (what the pipeline found) and reports, per fault type:
 
     python evaluation/evaluate.py            # prints a table, writes evaluation/results.md
     python evaluation/evaluate.py --csv evaluation/history.csv   # also appends CSV rows
+    python evaluation/evaluate.py --compare evaluation/history.csv  # last run vs the one before
 """
 
 from __future__ import annotations
@@ -195,6 +196,154 @@ def append_csv(r: dict, path: str) -> None:
         w.writerows(to_csv_rows(r))
 
 
+# --- Comparing two runs from history.csv -----------------------------------
+
+# Below this many detections a p95 is close to "the slowest one", so a change
+# in it says little. 20 is where p95 stops being the single maximum.
+MIN_DETECTIONS_FOR_P95 = 20
+
+
+def _num(value: str) -> float | None:
+    return None if value == "" else float(value)
+
+
+def load_history(path: str) -> list[dict]:
+    """Read a history CSV written by `append_csv` into a list of runs, oldest first.
+
+    Each run is ``{"evaluated_at", "since", "rows": {fault_type: row}}`` with
+    numbers parsed back from strings (empty cells become None). Runs are grouped
+    by ``evaluated_at``, which every row of one run shares.
+    """
+    runs: dict[str, dict] = {}
+    with open(path, newline="") as f:
+        for raw in csv.DictReader(f):
+            run = runs.setdefault(raw["evaluated_at"], {
+                "evaluated_at": raw["evaluated_at"], "since": raw["since"], "rows": {}})
+            run["rows"][raw["fault_type"]] = {
+                k: _num(raw[k]) for k in CSV_FIELDS if k not in ("evaluated_at", "since", "fault_type")
+            }
+    return list(runs.values())
+
+
+def window_minutes(run: dict) -> float | None:
+    """Length of the scored window, or None for a run scored from the start."""
+    if not run["since"]:
+        return None
+    end = datetime.fromisoformat(run["evaluated_at"])
+    return (end - datetime.fromisoformat(run["since"])).total_seconds() / 60
+
+
+def _field(row: dict | None, key: str) -> float | None:
+    return None if row is None else row[key]
+
+
+def _window_label(minutes: float | None) -> str:
+    return "the full run" if minutes is None else f"the last {minutes:.0f} min"
+
+
+def _delta(before: float | None, after: float | None) -> float | None:
+    return None if before is None or after is None else after - before
+
+
+def compare_runs(before: dict, after: dict) -> dict:
+    """Per-type changes between two runs, plus warnings about comparing them at all.
+
+    The point is a before/after for one change (a new partitioning scheme,
+    compaction moved to Airflow). The numbers alone can mislead, so the result
+    also says when the two runs were scored over different windows (a full run
+    includes start-up, a steady-state window doesn't) and which latency changes
+    rest on too few detections to mean much.
+    """
+    types = ["ALL"] + sorted((set(before["rows"]) | set(after["rows"])) - {"ALL"})
+    rows = []
+    for t in types:
+        b, a = before["rows"].get(t), after["rows"].get(t)
+        detected = [_field(r, "detected") for r in (b, a)]
+        rows.append({
+            "fault_type": t,
+            "injected": (_field(b, "injected"), _field(a, "injected")),
+            "recall": (_field(b, "recall"), _field(a, "recall")),
+            "recall_delta": _delta(_field(b, "recall"), _field(a, "recall")),
+            "p50_s": (_field(b, "latency_p50_s"), _field(a, "latency_p50_s")),
+            "p50_delta_s": _delta(_field(b, "latency_p50_s"), _field(a, "latency_p50_s")),
+            "p95_s": (_field(b, "latency_p95_s"), _field(a, "latency_p95_s")),
+            "p95_delta_s": _delta(_field(b, "latency_p95_s"), _field(a, "latency_p95_s")),
+            "few_detections": any(d is None or d < MIN_DETECTIONS_FOR_P95 for d in detected),
+        })
+
+    warnings = []
+    wb, wa = window_minutes(before), window_minutes(after)
+    if (wb is None) != (wa is None) or (wb is not None and abs(wb - wa) > 1):
+        warnings.append(f"Not like-for-like: before scored {_window_label(wb)}, "
+                        f"after scored {_window_label(wa)}. "
+                        "A full run includes start-up, so its latency is higher.")
+    if any(r["few_detections"] for r in rows):
+        warnings.append(f"* fewer than {MIN_DETECTIONS_FOR_P95} detections in a run, "
+                        "so its p95 is roughly the slowest single case.")
+    overall_b, overall_a = before["rows"].get("ALL", {}), after["rows"].get("ALL", {})
+    return {
+        "before": before["evaluated_at"],
+        "after": after["evaluated_at"],
+        "rows": rows,
+        "precision": (overall_b.get("precision"), overall_a.get("precision")),
+        "false_positives": (overall_b.get("false_positives"), overall_a.get("false_positives")),
+        "warnings": warnings,
+    }
+
+
+def _pair(pair, pct=False, secs=False, delta=None, delta_unit=""):
+    text = f"{_fmt(pair[0], pct, secs)} → {_fmt(pair[1], pct, secs)}"
+    if delta is not None:
+        text += f" ({delta:+.1f}{delta_unit})" if pct else f" ({delta:+.0f}{delta_unit})"
+    return text
+
+
+def _count(x):
+    return None if x is None else int(x)
+
+
+def comparison_to_markdown(c: dict) -> str:
+    lines = [
+        "# ReconStream run comparison",
+        "",
+        f"Before: {c['before']}  ",
+        f"After: {c['after']}",
+        "",
+        "| Fault type | Injected | Recall | Latency p50 | Latency p95 |",
+        "|---|---|---|---|---|",
+    ]
+    for r in c["rows"]:
+        recall_pp = None if r["recall_delta"] is None else r["recall_delta"] * 100
+        mark = "*" if r["few_detections"] else ""
+        lines.append(
+            f"| {r['fault_type']} "
+            f"| {_pair(tuple(_count(x) for x in r['injected']))} "
+            f"| {_pair(r['recall'], pct=True, delta=recall_pp, delta_unit=' pp')} "
+            f"| {_pair(r['p50_s'], secs=True, delta=r['p50_delta_s'], delta_unit='s')} "
+            f"| {_pair(r['p95_s'], secs=True, delta=r['p95_delta_s'], delta_unit='s')}{mark} |"
+        )
+    lines += [
+        "",
+        f"Precision (open exceptions): {_pair(c['precision'], pct=True)}. "
+        f"False positives: {_pair(tuple(_count(x) for x in c['false_positives']))}.",
+    ]
+    if c["warnings"]:
+        lines += [""] + [f"- {w}" for w in c["warnings"]]
+    return "\n".join(lines) + "\n"
+
+
+def compare_main(path: str, before_idx: int, after_idx: int) -> str:
+    runs = load_history(path)
+    if len(runs) < 2:
+        raise SystemExit(f"{path} has {len(runs)} run(s); need at least 2 to compare")
+    try:
+        before, after = runs[before_idx], runs[after_idx]
+    except IndexError:
+        raise SystemExit(f"{path} has {len(runs)} runs; --before/--after must be in "
+                         f"-{len(runs)}..{len(runs) - 1}") from None
+    return comparison_to_markdown(compare_runs(before, after))
+
+
 def _aware(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
@@ -202,9 +351,6 @@ def _aware(dt: datetime | None) -> datetime | None:
 
 
 def main() -> None:
-    import psycopg2
-    import trino
-
     p = argparse.ArgumentParser()
     p.add_argument("--pg", default=os.environ.get(
         "BOOKINGS_DSN", "postgresql://recon:recon@localhost:5432/bookings"))
@@ -217,7 +363,21 @@ def main() -> None:
     p.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "results.md"))
     p.add_argument("--csv", default=os.environ.get("EVAL_CSV") or None,
                    help="also append per-type results to this CSV file (kept across runs)")
+    p.add_argument("--compare", metavar="HISTORY_CSV",
+                   help="compare two runs from a history CSV and exit (no database needed)")
+    p.add_argument("--before", type=int, default=-2,
+                   help="run to compare from, as a Python index into the file's runs (default -2)")
+    p.add_argument("--after", type=int, default=-1,
+                   help="run to compare to (default -1, the newest)")
     args = p.parse_args()
+
+    if args.compare:
+        print(compare_main(args.compare, args.before, args.after))
+        return
+
+    # Imported here so --compare works on a laptop without the database drivers.
+    import psycopg2
+    import trino
 
     with psycopg2.connect(args.pg) as conn, conn.cursor() as cur:
         cur.execute("""SELECT booking_id, fault_type, expected_exception, expect_resolved,

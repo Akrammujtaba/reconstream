@@ -137,6 +137,15 @@ Spark and Trino both support Iceberg's JDBC catalog, and it reuses the Postgres 
 
 The generator writes every injected fault to `audit.injected_faults`, with the time it became detectable. The evaluator compares that to `gold.recon_exceptions` and reports recall, precision, and detection latency per type. Noise that must **not** alert (redeliveries, out-of-order events, failed attempts before success, late-but-valid payments) is mixed in, so precision is measured too.
 
+### Why does the run comparison print warnings and not just deltas?
+
+The open roadmap items (bucket partitioning, compaction in its own DAG) are "measure before and after" changes, so `evaluate.py --compare` reads two runs from `history.csv` and prints recall and p50/p95 change per type. A bare delta can mislead in two common ways, so it says so instead of leaving it to the reader:
+
+- **Different windows.** A full run includes start-up and restart catch-up, a steady-state window (`EVAL_SINCE_MINUTES`) doesn't. In the results table, the same run gives a 313s p95 over the full 30 minutes and 79s over the last 15, partly because the window starts after start-up. Comparing a full run with a later steady-state run would credit a change with some of that gap. Windows that differ by more than a minute get a "not like-for-like" line.
+- **Small samples.** With fewer than 20 detections a p95 is about the slowest single case, so one slow booking moves it a lot. Those cells get a `*`.
+
+It runs on the CSV only, so it works on a laptop without Postgres or Trino.
+
 ### What would change at real scale?
 
 - Partition `silver.payments` by `bucket(N, booking_id)` so the semi-joins on scope ids prune files.

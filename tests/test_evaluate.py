@@ -4,12 +4,17 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "evaluation"))
+import pytest  # noqa: E402
 from evaluate import (  # noqa: E402
     CSV_FIELDS,
     Found,
     Truth,
     append_csv,
+    compare_main,
+    compare_runs,
+    comparison_to_markdown,
     compute_report,
+    load_history,
     percentile,
     to_csv_rows,
     to_markdown,
@@ -96,3 +101,85 @@ def test_append_csv_writes_header_once_and_keeps_history(tmp_path):
         rows = list(csv.DictReader(f))
     assert len(rows) == 6  # 3 rows per run, two runs
     assert rows[0]["fault_type"] == "ALL" and float(rows[0]["recall"]) == 0.5
+
+
+def _run(now, detections, latency_s, since_minutes=None, false_positives=0):
+    """A report with `detections` duplicate charges, each found `latency_s` late,
+    plus one MISSING_PAYMENT that is never found."""
+    t = now - timedelta(minutes=10)
+    truth = [Truth(f"d{i}", "DUPLICATE_CHARGE", "DUPLICATE_CHARGE", False, t)
+             for i in range(detections)]
+    truth.append(Truth("m0", "MISSING_PAYMENT", "MISSING_PAYMENT", False, t))
+    found = [Found(f"d{i}", "DUPLICATE_CHARGE", "OPEN", t + timedelta(seconds=latency_s), t)
+             for i in range(detections)]
+    found += [Found(f"fp{i}", "AMOUNT_MISMATCH", "OPEN", t, t) for i in range(false_positives)]
+    since = now - timedelta(minutes=since_minutes) if since_minutes else None
+    return compute_report(truth, found, now, since=since)
+
+
+def test_load_history_groups_rows_by_run_and_parses_numbers(tmp_path):
+    path = str(tmp_path / "history.csv")
+    append_csv(_run(NOW, 25, 60), path)
+    append_csv(_run(NOW + timedelta(hours=1), 25, 45), path)
+    runs = load_history(path)
+    assert [r["evaluated_at"] for r in runs] == [NOW.isoformat(),
+                                                  (NOW + timedelta(hours=1)).isoformat()]
+    dup = runs[1]["rows"]["DUPLICATE_CHARGE"]
+    assert (dup["injected"], dup["detected"], dup["latency_p50_s"]) == (25, 25, 45)
+    # Precision is only on the ALL row; empty cells come back as None, not "".
+    assert dup["precision"] is None
+    assert runs[0]["rows"]["ALL"]["recall"] == 25 / 26
+    assert runs[0]["rows"]["MISSING_PAYMENT"]["latency_p50_s"] is None
+
+
+def test_compare_reports_latency_and_recall_change_per_type(tmp_path):
+    path = str(tmp_path / "history.csv")
+    append_csv(_run(NOW, 25, 60, since_minutes=15), path)
+    append_csv(_run(NOW + timedelta(hours=1), 25, 45, since_minutes=15), path)
+    before, after = load_history(path)
+    c = compare_runs(before, after)
+    by_type = {r["fault_type"]: r for r in c["rows"]}
+    assert [r["fault_type"] for r in c["rows"]][0] == "ALL"
+    dup = by_type["DUPLICATE_CHARGE"]
+    assert dup["p50_s"] == (60, 45) and dup["p50_delta_s"] == -15
+    assert dup["recall_delta"] == 0
+    assert not dup["few_detections"]
+    # A type with no detections has no latency to compare, and says so.
+    missing = by_type["MISSING_PAYMENT"]
+    assert missing["p50_delta_s"] is None and missing["few_detections"]
+    md = comparison_to_markdown(c)
+    assert "| DUPLICATE_CHARGE | 25 → 25 | 100.0% → 100.0% (+0.0 pp) | 60s → 45s (-15s) |" in md
+    assert "Not like-for-like" not in md
+
+
+def test_compare_warns_when_windows_differ_or_samples_are_small(tmp_path):
+    path = str(tmp_path / "history.csv")
+    append_csv(_run(NOW, 5, 60), path)                                         # full run
+    append_csv(_run(NOW + timedelta(hours=1), 5, 30, since_minutes=15), path)  # last 15 min
+    md = comparison_to_markdown(compare_runs(*load_history(path)))
+    assert "before scored the full run, after scored the last 15 min" in md
+    assert "fewer than 20 detections" in md
+    assert "| 60s → 30s (-30s)* |" in md
+
+
+def test_compare_shows_precision_and_false_positive_change(tmp_path):
+    path = str(tmp_path / "history.csv")
+    append_csv(_run(NOW, 25, 60), path)
+    append_csv(_run(NOW + timedelta(hours=1), 25, 60, false_positives=1), path)
+    c = compare_runs(*load_history(path))
+    assert c["false_positives"] == (0, 1)
+    assert "False positives: 0 → 1." in comparison_to_markdown(c)
+
+
+def test_compare_main_picks_runs_by_index_and_needs_two(tmp_path):
+    path = str(tmp_path / "history.csv")
+    append_csv(_run(NOW, 25, 60), path)
+    with pytest.raises(SystemExit, match="need at least 2"):
+        compare_main(path, -2, -1)
+    append_csv(_run(NOW + timedelta(hours=1), 25, 50), path)
+    append_csv(_run(NOW + timedelta(hours=2), 25, 40), path)
+    # Default is the last two runs; --before 0 compares the newest to the first.
+    assert "50s → 40s (-10s)" in compare_main(path, -2, -1)
+    assert "60s → 40s (-20s)" in compare_main(path, 0, -1)
+    with pytest.raises(SystemExit, match="must be in"):
+        compare_main(path, 5, -1)

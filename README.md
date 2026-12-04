@@ -95,6 +95,7 @@ Per type (steady state), p50 / p95: duplicate charge 29s / 53s, amount mismatch 
 
 To reproduce: run `docker compose run --rm evaluator` after the stack has generated traffic for 20+ minutes. Set `EVAL_SINCE_MINUTES=15` to score only the most recent window.
 Set `EVAL_CSV=/out/history.csv` to also append the numbers to `evaluation/history.csv` (one row per fault type plus an `ALL` row, raw values), so runs before and after a change can be compared in one file.
+Then `python evaluation/evaluate.py --compare evaluation/history.csv` prints the change in recall and p50/p95 per type between the last two runs (`--before`/`--after` pick others). It warns when the two runs scored different windows, and marks a p95 that rests on fewer than 20 detections.
 
 In unit tests, a 15-minute simulated run with every fault type, pushed through the parsing and reconciliation code, finds **exactly** the injected faults: no misses, no false positives, and every late payment resolved (`tests/test_generator_end_to_end.py`).
 
