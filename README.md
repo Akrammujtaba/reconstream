@@ -170,6 +170,7 @@ cd dbt && dbt seed --target ci --profiles-dir . && dbt build --target ci --profi
 - **DLQ replay:** records the webhook dead-lettered are fixed only when every error matches a known fixer, then re-posted through the webhook; real errors and future-dated events stay put
 - **dbt:** 23 data tests on DuckDB fixtures, including SCD2 integrity and no booking left open as both `DUPLICATE_CHARGE` and `MISSING_PAYMENT`, plus a dbt unit test pinning the aging buckets in `fct_open_exception_aging` at their exact edges
 - **Alert contract:** alerts for all six exception types, built by the real reconcile path, are validated against `docs/alert.schema.json`, so a renamed or dropped field fails CI instead of a pager or Slack consumer
+- **Alert rules:** every metric, label and label value in `infra/prometheus/alerts.yml` must show up in what the stream and the webhook actually expose, so a rename can't leave a page that never fires
 - **Finance queries:** every query in `docs/queries.md` runs unchanged on the DuckDB fixtures and is checked against hand-computed answers, so the docs break the build instead of breaking for finance
 - **dbt incremental:** `fct_recon_exceptions` is rebuilt from changed rows only; a pytest runs dbt twice on DuckDB and checks that resolves, new exceptions, and late-committing writes all land
 - **CI** (GitHub Actions): lint, unit tests, dbt build, Airflow DAG import, Docker build, Terraform validate

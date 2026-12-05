@@ -55,6 +55,10 @@ Writing the schema surfaced a real gap. Spark's `to_json` drops null fields by d
 
 The total opened-vs-resolved panel hides which type is piling up. Lots of `MISSING_PAYMENT` that open and then resolve is normal late-payment noise; `DUPLICATE_CHARGE` opening with nothing resolving is money a human has to chase. So each batch counts its plan rows by type and change, and the stream pushes `reconstream_exception_changes_total{exception_type, change}`. "Opened" means new or re-opened, the same rows that alert; an exception that is simply still open is not counted. The dashboard panel plots opened above zero and resolved below it, per 15 minutes. Like `reconstream_events_total`, it is a running total held in a Gauge, because the Pushgateway keeps the last pushed value and `increase()` handles the reset after a restart. `tests/test_observability.py` also fails if a dashboard query names a metric the code no longer emits, since that would leave a panel empty without any error.
 
+### Why test the Prometheus alert rules against the code?
+
+A dashboard panel on a dead metric is at least visibly empty. An alert rule on one just returns no series and never fires, and nothing complains. So `tests/test_observability.py` reads each rule in `infra/prometheus/alerts.yml` and checks every `reconstream_*` and `webhook_*` selector against what would really be scraped: the stream's Pushgateway snapshot, and the webhook's own `/metrics` after the test posts one good and one bad delivery. The metric name and each label must exist, and an exact label value must be one the code emits (`outcome="rejected"`) or, for `exception_type`, one of the six types in the dbt seed, since the stream only exposes types it has seen. Regex matchers are only checked by label name. A second test feeds it a renamed metric and a wrong outcome to prove the parsing catches them. When it was added, all four existing rules passed.
+
 ### What makes every write idempotent?
 
 Spark can replay a micro-batch after a crash, so every write must be safe to repeat:
