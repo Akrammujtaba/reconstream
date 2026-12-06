@@ -418,3 +418,25 @@ def test_heartbeats_on_the_bookings_topic_are_dropped_and_ignored(spark):
     proc.process(batch(spark, [heartbeat(T0 + timedelta(minutes=3), p, topic=BOOKINGS_TOPIC)
                                for p in range(3)]), 1)
     assert store.e == {} and list(store.b) == ["b1"]
+
+
+def test_debezium_heartbeat_topics_are_ignored(spark):
+    # Debezium's own heartbeat record and a change event for its heartbeat table.
+    # The job doesn't subscribe to these topics; if it ever did, they must not
+    # count as input, land in bronze, or move the watermark.
+    store, proc, clock = make(spark)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+    before = proc.watermark
+    clock.now = T0 + timedelta(minutes=3)
+    hb_row = {"id": 1, "beat_at": iso(T0 + timedelta(minutes=3))}
+    beats = [
+        ("__debezium-heartbeat.pg", {"ts_ms": 0}, T0 + timedelta(minutes=3)),
+        ("pg.public.debezium_heartbeat",
+         {"before": None, "after": hb_row, "source": {"lsn": 2, "ts_ms": 0}, "op": "u",
+          "ts_ms": 0}, T0 + timedelta(minutes=3)),
+    ]
+    proc.process(batch(spark, beats), 1)
+    assert proc.last_stats["input_rows"] == 0
+    assert store.bronze_rows == 1, "only b1's change from batch 0"
+    assert proc.watermark == before
+    assert store.e == {} and list(store.b) == ["b1"]

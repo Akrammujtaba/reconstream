@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from reconstream.config import Settings  # noqa: E402
 from reconstream.spark_session import build_spark  # noqa: E402
 from reconstream.store import IcebergStore  # noqa: E402
-from reconstream.stream_processor import StreamProcessor  # noqa: E402
+from reconstream.stream_processor import StreamProcessor, source_topics  # noqa: E402
 from reconstream.tables import ensure_tables  # noqa: E402
 
 
@@ -34,7 +34,7 @@ def main() -> None:
     source = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", settings.kafka_bootstrap)
-        .option("subscribe", f"{settings.bookings_topic},{settings.payments_topic}")
+        .option("subscribe", ",".join(source_topics(settings)))
         .option("startingOffsets", "earliest")
         .option("maxOffsetsPerTrigger", settings.max_offsets_per_trigger)
         .option("failOnDataLoss", "false")

@@ -26,7 +26,18 @@ Every 10 seconds the webhook writes `{"type": "heartbeat", "emitted_at": ..., "p
 - **Not data.** Heartbeats skip bronze and silver and don't count as input rows, so they don't trigger compaction. A heartbeat-only batch runs reconciliation only when the watermark actually moved, and then checks just the bookings whose deadline it crossed.
 - **Still event time.** If Spark falls behind, it reads old heartbeats with old timestamps, so lag still cannot create false timeouts.
 
-The limit: heartbeats prove the payments topic is caught up, not the Debezium bookings topic. If Debezium stalled, a booking change it hasn't delivered yet (say, a cancellation) could be judged on stale state. That was already true whenever real payment traffic moved the watermark, and the exception resolves once the change arrives or the nightly batch runs. Debezium's own `heartbeat.interval.ms` is the next step for that side.
+The limit: heartbeats prove the payments topic is caught up, not the Debezium bookings topic. If Debezium stalled, a booking change it hasn't delivered yet (say, a cancellation) could be judged on stale state. That was already true whenever real payment traffic moved the watermark, and the exception resolves once the change arrives or the nightly batch runs. Debezium's own heartbeat now runs (next question), but only to keep the replication slot moving; using it for the watermark is still the next step for that side.
+
+### Why does Debezium write to a heartbeat table?
+
+WAL is shared by the whole Postgres server, but a replication slot only moves forward when Debezium confirms a change from its own database. The same server also hosts the Iceberg catalog and Airflow metadata, which write all the time. If bookings go quiet, the slot keeps pointing at the last booking change and Postgres has to keep every WAL segment written since, until the disk fills.
+
+`heartbeat.interval.ms` alone doesn't fix that: it makes Debezium emit heartbeat records, but there is still no change from `bookings` to confirm. So every 10 seconds Debezium also runs `heartbeat.action.query`, an upsert of the single row in `public.debezium_heartbeat`. That table is in the publication and the connector's include list, because with `pgoutput` a write to an unpublished table sends Debezium nothing.
+
+- **One row.** The query is `INSERT ... ON CONFLICT (id) DO UPDATE`, so the table never grows.
+- **Ignored by the stream.** Debezium writes to `__debezium-heartbeat.pg` and `pg.public.debezium_heartbeat`. The job subscribes to the bookings and payments topics only, and each batch is filtered to those two as well, so a widened subscription still can't count heartbeats as input or move the watermark.
+- **Tested without a stack.** `tests/test_debezium_connector.py` checks that every captured table is created and published, that the action query hits the heartbeat table, and that no heartbeat topic is subscribed.
+- **Existing volumes.** `01-init.sql` only runs on a fresh `pgdata` volume. On an old one, create the table and run `ALTER PUBLICATION reconstream_pub ADD TABLE public.debezium_heartbeat`, or `docker compose down -v`.
 
 ### How is a duplicate *delivery* different from a duplicate *charge*?
 
@@ -156,4 +167,4 @@ It runs on the CSV only, so it works on a laptop without Postgres or Trino.
 - Run compaction as its own scheduled job instead of inside the stream, so it never pauses detection.
 - Run on EMR Serverless or Kubernetes with checkpoints in S3 instead of local mode.
 - Move SLAs (already configurable per currency through an env var) and refund policy into a config table so they can differ per market or merchant.
-- Add Debezium's own heartbeat so the bookings topic is covered too, not just payments.
+- Use Debezium's heartbeat (already emitted) to move the watermark, so the bookings topic is covered too, not just payments.

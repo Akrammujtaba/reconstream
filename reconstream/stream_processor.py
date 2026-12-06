@@ -43,6 +43,16 @@ from reconstream.reconcile import CAPTURED, plan_exception_changes, reconcile, s
 log = logging.getLogger("reconstream.stream")
 
 
+def source_topics(settings: Settings) -> list[str]:
+    """The Kafka topics the stream reads: Debezium's bookings changes and webhook payments.
+
+    The job subscribes to exactly these, and each batch is filtered to them too,
+    so Debezium's heartbeat topics (`__debezium-heartbeat.<prefix>` and the
+    heartbeat table's own change topic) never reach parsing.
+    """
+    return [settings.bookings_topic, settings.payments_topic]
+
+
 def compaction_reason(batches_since: int, every: int, open_delete_files: int,
                       threshold: int) -> str | None:
     """Why to compact now, or None.
@@ -166,6 +176,11 @@ class StreamProcessor:
         """Kept to as few Spark actions as possible: each one costs a job launch,
         and with small batches that fixed cost dominates."""
         s = self.settings
+        # Only the two source topics are subscribed, but Debezium also writes to
+        # its own heartbeat topic and to the heartbeat table's change topic. If a
+        # subscription ever widens (a pattern, a new topic), those records must not
+        # count as input, land in bronze, or move the watermark.
+        batch = batch.where(F.col("topic").isin(*source_topics(s)))
         counts = batch.groupBy("topic", is_heartbeat().alias("hb")).count().collect()
         per_topic = {r["topic"]: r["count"] for r in counts if not r["hb"]}
         heartbeats = sum(r["count"] for r in counts if r["hb"])

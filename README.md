@@ -197,7 +197,7 @@ Planned improvements are tracked in [ROADMAP.md](ROADMAP.md).
 
 - **AWS:** `infra/terraform` provisions the S3 lake bucket, Glue catalog databases, an EMR Serverless Spark application, and least-privilege IAM. Kafka would move to MSK and Airflow to MWAA.
 - **Scale:** partition `silver.payments` by `bucket(booking_id)` so the per-batch semi-joins prune files, and move compaction to a separate job so it never pauses the stream.
-- **Idle watermark:** heartbeats come from the webhook, so they cover the payments topic only. If Debezium stalled during a quiet period, bookings it hasn't delivered yet would be missed until the nightly run; Debezium's own `heartbeat.interval.ms` could cover that side.
+- **Idle watermark:** heartbeats come from the webhook, so they cover the payments topic only. If Debezium stalled during a quiet period, bookings it hasn't delivered yet would be missed until the nightly run. Debezium already sends its own heartbeat every 10s and upserts a one-row `public.debezium_heartbeat` table, which keeps the replication slot from holding WAL when bookings are quiet; the stream ignores both heartbeat topics today, and using them to move the watermark is the next step.
 - **Rules:** SLAs can already differ per currency (`RECON_SLA_MINUTES_BY_CURRENCY`, e.g. `INR=5`), and refund rounding can be absorbed with `RECON_REFUND_TOLERANCE_CENTS` (default 0, exact match); per-market refund policies, multi-currency FX tolerance, and per-merchant SLAs would come from a config table rather than code constants.
 
 ## License

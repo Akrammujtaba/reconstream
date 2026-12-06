@@ -19,8 +19,22 @@ CREATE TABLE public.bookings (
 ALTER TABLE public.bookings REPLICA IDENTITY FULL;
 CREATE INDEX bookings_status_updated_idx ON public.bookings (status, updated_at);
 
--- Only this table is published for logical replication.
-CREATE PUBLICATION reconstream_pub FOR TABLE public.bookings;
+-- One-row table Debezium updates on every heartbeat (heartbeat.action.query).
+-- WAL is shared by the whole server, but the replication slot only moves forward
+-- when Debezium receives a change from this database. If bookings go quiet while
+-- the iceberg/airflow databases keep writing, the slot would hold that WAL and
+-- the disk would fill. Touching this row gives Debezium a change to confirm.
+-- One row, upserted, so the table never grows.
+CREATE TABLE public.debezium_heartbeat (
+    id      INT PRIMARY KEY,
+    beat_at TIMESTAMPTZ NOT NULL
+);
+INSERT INTO public.debezium_heartbeat (id, beat_at) VALUES (1, now());
+
+-- Only these tables are published for logical replication. The heartbeat table
+-- has to be here: with pgoutput, a write to an unpublished table sends nothing
+-- to Debezium, so it would not move the slot.
+CREATE PUBLICATION reconstream_pub FOR TABLE public.bookings, public.debezium_heartbeat;
 
 -- Ground truth written by the traffic generator. Not replicated.
 CREATE SCHEMA audit;
