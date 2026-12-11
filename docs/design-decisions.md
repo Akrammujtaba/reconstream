@@ -70,6 +70,12 @@ The total opened-vs-resolved panel hides which type is piling up. Lots of `MISSI
 
 A dashboard panel on a dead metric is at least visibly empty. An alert rule on one just returns no series and never fires, and nothing complains. So `tests/test_observability.py` reads each rule in `infra/prometheus/alerts.yml` and checks every `reconstream_*` and `webhook_*` selector against what would really be scraped: the stream's Pushgateway snapshot, and the webhook's own `/metrics` after the test posts one good and one bad delivery. The metric name and each label must exist, and an exact label value must be one the code emits (`outcome="rejected"`) or, for `exception_type`, one of the six types in the dbt seed, since the stream only exposes types it has seen. Regex matchers are only checked by label name. A second test feeds it a renamed metric and a wrong outcome to prove the parsing catches them. When it was added, all four existing rules passed.
 
+### Why check the dbt fixtures against the Spark DDL?
+
+dbt in CI never sees the real tables. It builds on DuckDB from CSV copies of silver and gold in `dbt/seeds/ci_fixtures`, which is what makes it fast and runnable without a stack. The catch is that those CSVs are a second copy of the schema. Rename `occurred_at` in `reconstream/tables.py` and forget the CSV, and every dbt test stays green while the nightly run fails on the real table. A type can drift the same way: a column DuckDB reads as text because its fixture rows are empty still passes, but tests a different thing.
+
+`tests/test_schema_contract.py` closes that loop. For every table dbt reads with `source()`, it has Spark parse the column list from the DDL, then checks that the fixture has exactly those columns and that every non-string column is declared in `_fixtures.yml` with the matching DuckDB type (`BIGINT` to `bigint`, `INT` to `integer`, and so on). Strings may be left out, since DuckDB reads CSV text as `varchar` anyway. Because dbt already fails if a model names a column the fixture lacks, fixture = DDL means models = DDL too. The same file checks that every Great Expectations check names a column the silver table really has; the GX unit tests build their own small DataFrames, so they would not notice. A negative test feeds it a renamed column, a narrowed type and a missing declaration to prove it fails on each. All three tables matched when it was added.
+
 ### What makes every write idempotent?
 
 Spark can replay a micro-batch after a crash, so every write must be safe to repeat:

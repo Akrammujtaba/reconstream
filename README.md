@@ -159,7 +159,7 @@ Every message has the same 13 fields, nulls included. The contract is [docs/aler
 
 ```bash
 pip install -r requirements-dev.txt     # needs Java 17 for local Spark
-pytest                                  # 144 tests (10 need dbt-duckdb)
+pytest                                  # 208 tests (10 need dbt-duckdb)
 cd dbt && dbt seed --target ci --profiles-dir . && dbt build --target ci --profiles-dir .
 ```
 
@@ -172,6 +172,7 @@ cd dbt && dbt seed --target ci --profiles-dir . && dbt build --target ci --profi
 - **Alert contract:** alerts for all six exception types, built by the real reconcile path, are validated against `docs/alert.schema.json`, so a renamed or dropped field fails CI instead of a pager or Slack consumer
 - **Alert rules:** every metric, label and label value in `infra/prometheus/alerts.yml` must show up in what the stream and the webhook actually expose, so a rename can't leave a page that never fires
 - **Finance queries:** every query in `docs/queries.md` runs unchanged on the DuckDB fixtures and is checked against hand-computed answers, so the docs break the build instead of breaking for finance
+- **Schema contract:** the dbt CI fixtures must have exactly the columns of the Iceberg tables in `reconstream/tables.py` (parsed by Spark), with every non-string column declared as the same type, and every Great Expectations check must name a real column, so dbt can't pass CI on a table shape Spark no longer writes
 - **dbt incremental:** `fct_recon_exceptions` is rebuilt from changed rows only; a pytest runs dbt twice on DuckDB and checks that resolves, new exceptions, and late-committing writes all land
 - **CI** (GitHub Actions): lint, unit tests, dbt build, Airflow DAG import, Docker build, Terraform validate
 
@@ -186,7 +187,7 @@ airflow/dags/         nightly reconciliation and maintenance DAGs
 dbt/                  staging, finance marts, snapshot, tests, CI fixtures
 evaluation/           scores the live pipeline against injected faults
 infra/                Postgres, Debezium, Spark, Airflow, Trino, Prometheus, Grafana, Terraform
-tests/                137 unit and scenario tests
+tests/                208 unit and scenario tests
 ```
 
 ## What's next
