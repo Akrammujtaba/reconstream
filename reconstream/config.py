@@ -95,6 +95,10 @@ class Settings:
     compact_delete_file_threshold: int = 0
     # Refund vs. capture differences up to this many cents are not a REFUND_MISMATCH.
     refund_tolerance_cents: int = 0
+    # Change topic of Debezium's heartbeat table. When set, heartbeats move the
+    # watermark only as far as both this and the payments heartbeats have shown.
+    # Empty means payments heartbeats alone (the default for Settings built in code).
+    bookings_heartbeat_topic: str = ""
 
     def sla_for(self, currency: str | None) -> int:
         """SLA minutes for a currency, falling back to the global default."""
@@ -129,6 +133,11 @@ class Settings:
             compact_delete_file_threshold=env_int("COMPACT_DELETE_FILE_THRESHOLD", "20", minimum=0),
             # Default 0 keeps the exact-match rule; set to 1 to absorb rounding on partial refunds.
             refund_tolerance_cents=parse_refund_tolerance(_env("RECON_REFUND_TOLERANCE_CENTS", "0")),
+            # Debezium upserts public.debezium_heartbeat every 10s; its change events
+            # travel through the WAL behind every earlier bookings commit. Set to ""
+            # to go back to payments heartbeats only (e.g. a source without that table).
+            bookings_heartbeat_topic=_env("BOOKINGS_HEARTBEAT_TOPIC",
+                                          "pg.public.debezium_heartbeat").strip(),
         )
 
 

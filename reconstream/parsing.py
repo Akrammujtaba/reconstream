@@ -125,3 +125,23 @@ def parse_heartbeats(raw: DataFrame) -> DataFrame:
         .groupBy("topic", "partition")
         .agg(F.max("emitted_at").alias("emitted_at"), F.max("partitions").alias("partitions"))
     )
+
+
+def parse_bookings_heartbeat(raw: DataFrame) -> DataFrame:
+    """Newest `beat_at` from change events of Debezium's heartbeat table.
+
+    Debezium runs `heartbeat.action.query` every 10 seconds, an upsert of the one
+    row in `public.debezium_heartbeat` stamped with the database's `now()`. That
+    write goes through the WAL like any bookings commit, and Debezium reads the
+    WAL in commit order. So when its change event shows up with beat_at = T,
+    every bookings change committed before T has already been handed to Kafka.
+
+    Why not `__debezium-heartbeat.<prefix>`: that record's `ts_ms` is the
+    connector's clock when it emitted the heartbeat, not the commit time of
+    anything it has read from the WAL. It shows Debezium is alive, not that it
+    has caught up.
+    """
+    beat_at = F.to_timestamp(
+        F.get_json_object(F.col("value").cast("string"), "$.after.beat_at")
+    )
+    return raw.select(beat_at.alias("beat_at")).agg(F.max("beat_at").alias("beat_at"))

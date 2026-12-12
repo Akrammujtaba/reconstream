@@ -4,8 +4,10 @@ Each micro-batch:
   1. lands raw records in bronze (replay log)
   2. upserts bookings (CDC) and payments (webhooks) into silver, idempotently
   3. advances an event-time watermark: newest event seen minus allowed lateness.
-     Heartbeats on the payments topic move it too, so deadlines still pass
-     when traffic is quiet; they are never written to bronze or silver
+     Heartbeats move it too, so deadlines still pass when traffic is quiet, but
+     only as far as both sources have shown: the webhook's heartbeats for the
+     payments topic and Debezium's heartbeat table for bookings. Neither is ever
+     written to bronze or silver
   4. re-reconciles only the bookings whose answer can have changed:
        - bookings or payments that arrived in this batch, and
        - bookings whose SLA deadline fell between the previous and the new watermark
@@ -35,6 +37,7 @@ from reconstream.parsing import (
     is_heartbeat,
     latest_booking_per_key,
     parse_booking_changes,
+    parse_bookings_heartbeat,
     parse_heartbeats,
     parse_payment_events,
 )
@@ -51,6 +54,17 @@ def source_topics(settings: Settings) -> list[str]:
     heartbeat table's own change topic) never reach parsing.
     """
     return [settings.bookings_topic, settings.payments_topic]
+
+
+def subscribed_topics(settings: Settings) -> list[str]:
+    """What the Kafka source subscribes to: the data topics, plus the change topic
+    of Debezium's heartbeat table when it is used for the watermark.
+
+    That topic is read only for its timestamps. `__debezium-heartbeat.<prefix>`
+    is still not subscribed (see `parse_bookings_heartbeat` for why).
+    """
+    extra = [settings.bookings_heartbeat_topic] if settings.bookings_heartbeat_topic else []
+    return [*source_topics(settings), *extra]
 
 
 def compaction_reason(batches_since: int, every: int, open_delete_files: int,
@@ -82,6 +96,21 @@ def heartbeat_watermark(latest: dict[int, datetime], partitions: int) -> datetim
     if partitions <= 0 or any(p not in latest for p in range(partitions)):
         return None
     return min(latest[p] for p in range(partitions))
+
+
+def both_sides_reached(payments: datetime | None,
+                       bookings: datetime | None) -> datetime | None:
+    """Event time that both source topics have provably reached, or None.
+
+    Payments heartbeats only prove `payments.raw` is caught up. If Debezium is
+    stalled or behind, a cancellation it hasn't delivered yet is older than any
+    payments heartbeat, and moving the watermark past it would judge that
+    booking on stale state. So take the older of the two, and nothing until
+    both sides have reported.
+    """
+    if payments is None or bookings is None:
+        return None
+    return min(payments, bookings)
 
 
 def as_utc(value: datetime | None) -> datetime | None:
@@ -141,6 +170,8 @@ class StreamProcessor:
         # resumes from silver, and each partition sends a new heartbeat within seconds.
         self.heartbeats: dict[int, datetime] = {}
         self.heartbeat_partitions = 0
+        # Newest beat_at seen from Debezium's heartbeat table (bookings side).
+        self.bookings_heartbeat: datetime | None = None
         self._record_file_growth({})
 
     def _initial_watermark(self) -> datetime | None:
@@ -176,22 +207,33 @@ class StreamProcessor:
         """Kept to as few Spark actions as possible: each one costs a job launch,
         and with small batches that fixed cost dominates."""
         s = self.settings
-        # Only the two source topics are subscribed, but Debezium also writes to
-        # its own heartbeat topic and to the heartbeat table's change topic. If a
-        # subscription ever widens (a pattern, a new topic), those records must not
-        # count as input, land in bronze, or move the watermark.
-        batch = batch.where(F.col("topic").isin(*source_topics(s)))
-        counts = batch.groupBy("topic", is_heartbeat().alias("hb")).count().collect()
-        per_topic = {r["topic"]: r["count"] for r in counts if not r["hb"]}
-        heartbeats = sum(r["count"] for r in counts if r["hb"])
+        raw = batch
+        # Counted before filtering: the total tells us whether Spark capped this batch.
+        counts = raw.groupBy("topic", is_heartbeat().alias("hb")).count().collect()
+        data_topics = set(source_topics(s))
+        per_topic = {r["topic"]: r["count"] for r in counts
+                     if r["topic"] in data_topics and not r["hb"]}
+        heartbeats = sum(r["count"] for r in counts if r["topic"] in data_topics and r["hb"])
+        bookings_beats = sum(r["count"] for r in counts
+                             if s.bookings_heartbeat_topic and r["topic"] == s.bookings_heartbeat_topic)
+        # Only the data topics are processed. Debezium also writes to its own
+        # heartbeat topic and to the heartbeat table's change topic; those must
+        # never count as input, land in bronze, or be parsed as bookings.
+        batch = raw.where(F.col("topic").isin(*data_topics))
         # Heartbeats are not data: they don't count as input, so they never trigger
         # compaction or land in bronze, which stays a replay log of real events.
         stats: dict = {"input_rows": sum(per_topic.values())}
         heartbeat_time = None
-        if heartbeats:
-            stats["heartbeats"] = heartbeats
-            heartbeat_time = self._record_heartbeats(batch)
-            batch = batch.where(~is_heartbeat())
+        if heartbeats or bookings_beats:
+            if heartbeats:
+                stats["heartbeats"] = heartbeats
+                self._record_heartbeats(batch)
+                batch = batch.where(~is_heartbeat())
+            if bookings_beats:
+                stats["bookings_heartbeats"] = bookings_beats
+                capped = sum(r["count"] for r in counts) >= s.max_offsets_per_trigger
+                self._record_bookings_heartbeat(raw, capped)
+            heartbeat_time = self._heartbeat_reached()
         if stats["input_rows"] == 0:
             if heartbeat_time is not None:
                 before = self.watermark
@@ -254,15 +296,8 @@ class StreamProcessor:
         unseen = new_events.join(known, "event_id", "left_anti").count()
         return max(delivered - unseen, 0)
 
-    def _record_heartbeats(self, batch: DataFrame) -> datetime | None:
-        """Remember the newest heartbeat per payments partition; return the time all
-        partitions have reached, capped at our own clock.
-
-        The cap matters because the heartbeat time comes from the webhook's clock.
-        If that clock ran ahead, the watermark would jump forward and every open
-        booking would look overdue, the same failure the webhook guards against
-        by rejecting future-dated events.
-        """
+    def _record_heartbeats(self, batch: DataFrame) -> None:
+        """Remember the newest heartbeat per payments partition."""
         topic = self.settings.payments_topic
         for r in parse_heartbeats(batch).where(F.col("topic") == topic).collect():
             at = as_utc(r.emitted_at)
@@ -270,7 +305,41 @@ class StreamProcessor:
                 self.heartbeats[r.partition] = at
             if r.partitions:
                 self.heartbeat_partitions = r.partitions
+
+    def _record_bookings_heartbeat(self, raw: DataFrame, capped: bool) -> None:
+        """Remember the newest beat_at from Debezium's heartbeat table.
+
+        The heartbeat table and bookings are different topics, so Kafka gives no
+        ordering between them. Two things could put a heartbeat in this batch
+        while older bookings changes are still unread:
+          - Spark's maxOffsetsPerTrigger cap. With a backlog it reads only part
+            of each topic-partition, and the one-row heartbeat topic is cheap to
+            read in full. If the batch is at the cap, the heartbeat is skipped;
+            the next one comes 10 seconds later. Under the cap, Spark read
+            everything that existed when the batch was planned.
+          - The Connect producer's sends to different topics finishing out of
+            order. That window is milliseconds, and the allowed lateness that
+            every watermark candidate goes through covers it.
+        """
+        if capped:
+            log.info("batch hit maxOffsetsPerTrigger; bookings heartbeat not trusted this time")
+            return
+        topic = self.settings.bookings_heartbeat_topic
+        at = as_utc(parse_bookings_heartbeat(raw.where(F.col("topic") == topic)).first().beat_at)
+        if at is not None and (self.bookings_heartbeat is None or at > self.bookings_heartbeat):
+            self.bookings_heartbeat = at
+
+    def _heartbeat_reached(self) -> datetime | None:
+        """The event time heartbeats prove, capped at our own clock.
+
+        The cap matters because heartbeat times come from other clocks (the
+        webhook's, the bookings database's). If one ran ahead, the watermark
+        would jump forward and every open booking would look overdue, the same
+        failure the webhook guards against by rejecting future-dated events.
+        """
         reached = heartbeat_watermark(self.heartbeats, self.heartbeat_partitions)
+        if self.settings.bookings_heartbeat_topic:
+            reached = both_sides_reached(reached, self.bookings_heartbeat)
         return None if reached is None else min(reached, self.clock())
 
     def _advance_watermark(self, newest_event_times: list) -> None:

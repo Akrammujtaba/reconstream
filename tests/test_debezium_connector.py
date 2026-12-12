@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 from reconstream.config import Settings
-from reconstream.stream_processor import source_topics
+from reconstream.stream_processor import source_topics, subscribed_topics
 
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTOR = json.loads((ROOT / "infra/debezium/bookings-connector.json").read_text())
@@ -71,9 +71,21 @@ def test_every_captured_table_exists_and_is_published():
     assert set(included_tables()) == set(published_tables())
 
 
-def test_stream_does_not_subscribe_to_heartbeat_topics(monkeypatch):
-    for var in ("BOOKINGS_TOPIC", "PAYMENTS_TOPIC"):
+def test_stream_reads_only_the_heartbeat_table_topic(monkeypatch):
+    for var in ("BOOKINGS_TOPIC", "PAYMENTS_TOPIC", "BOOKINGS_HEARTBEAT_TOPIC"):
         monkeypatch.delenv(var, raising=False)
-    topics = source_topics(Settings.from_env())
-    assert topics == [f"{CONNECTOR['topic.prefix']}.public.bookings", "payments.raw"]
-    assert not set(topics) & set(heartbeat_topics())
+    settings = Settings.from_env()
+    data = source_topics(settings)
+    assert data == [f"{CONNECTOR['topic.prefix']}.public.bookings", "payments.raw"]
+    assert not set(data) & set(heartbeat_topics()), "heartbeats are never parsed as data"
+    # The heartbeat table's change topic is subscribed for the watermark; Debezium's
+    # own heartbeat topic is not (its ts_ms doesn't prove the connector is caught up).
+    table_topic = f"{CONNECTOR['topic.prefix']}.{HEARTBEAT_TABLE}"
+    assert settings.bookings_heartbeat_topic == table_topic
+    assert subscribed_topics(settings) == [*data, table_topic]
+
+
+def test_heartbeat_table_watermark_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("BOOKINGS_HEARTBEAT_TOPIC", "")
+    settings = Settings.from_env()
+    assert subscribed_topics(settings) == source_topics(settings)

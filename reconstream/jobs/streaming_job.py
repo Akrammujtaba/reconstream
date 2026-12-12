@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from reconstream.config import Settings  # noqa: E402
 from reconstream.spark_session import build_spark  # noqa: E402
 from reconstream.store import IcebergStore  # noqa: E402
-from reconstream.stream_processor import StreamProcessor, source_topics  # noqa: E402
+from reconstream.stream_processor import StreamProcessor, subscribed_topics  # noqa: E402
 from reconstream.tables import ensure_tables  # noqa: E402
 
 
@@ -34,7 +34,7 @@ def main() -> None:
     source = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", settings.kafka_bootstrap)
-        .option("subscribe", ",".join(source_topics(settings)))
+        .option("subscribe", ",".join(subscribed_topics(settings)))
         .option("startingOffsets", "earliest")
         .option("maxOffsetsPerTrigger", settings.max_offsets_per_trigger)
         .option("failOnDataLoss", "false")
@@ -49,9 +49,9 @@ def main() -> None:
         .start()
     )
     logging.getLogger("reconstream").info(
-        "streaming started: topics=%s,%s sla=%sm sla_by_currency=%s "
+        "streaming started: topics=%s sla=%sm sla_by_currency=%s "
         "refund_tolerance=%sc lateness=%ss",
-        settings.bookings_topic, settings.payments_topic,
+        ",".join(subscribed_topics(settings)),
         settings.sla_minutes, dict(settings.sla_minutes_by_currency),
         settings.refund_tolerance_cents, settings.allowed_lateness_seconds,
     )

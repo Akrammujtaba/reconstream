@@ -11,6 +11,7 @@ from reconstream.lakehouse import file_stats_from_snapshot
 from reconstream.observability import StreamMetrics
 from reconstream.stream_processor import (
     StreamProcessor,
+    both_sides_reached,
     compaction_reason,
     heartbeat_watermark,
 )
@@ -18,6 +19,7 @@ from reconstream.stream_processor import (
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 BOOKINGS_TOPIC = "pg.public.bookings"
 PAYMENTS_TOPIC = "payments.raw"
+BOOKINGS_HEARTBEAT_TOPIC = "pg.public.debezium_heartbeat"
 
 
 def settings(**over):
@@ -421,8 +423,8 @@ def test_heartbeats_on_the_bookings_topic_are_dropped_and_ignored(spark):
 
 
 def test_debezium_heartbeat_topics_are_ignored(spark):
-    # Debezium's own heartbeat record and a change event for its heartbeat table.
-    # The job doesn't subscribe to these topics; if it ever did, they must not
+    # Debezium's own heartbeat record and a change event for its heartbeat table,
+    # with the heartbeat table not configured as a watermark source. They must not
     # count as input, land in bronze, or move the watermark.
     store, proc, clock = make(spark)
     proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
@@ -440,3 +442,101 @@ def test_debezium_heartbeat_topics_are_ignored(spark):
     assert store.bronze_rows == 1, "only b1's change from batch 0"
     assert proc.watermark == before
     assert store.e == {} and list(store.b) == ["b1"]
+
+
+# ---------- Debezium's heartbeat table: the bookings side of the watermark ----------
+
+def bookings_heartbeat(at, lsn=2):
+    """A change event for public.debezium_heartbeat, as Debezium writes it."""
+    value = {"before": None, "after": {"id": 1, "beat_at": iso(at)},
+             "source": {"lsn": lsn, "ts_ms": 0}, "op": "u", "ts_ms": 0}
+    return (BOOKINGS_HEARTBEAT_TOPIC, value, at)
+
+
+def make_gated(spark, **over):
+    return make(spark, bookings_heartbeat_topic=BOOKINGS_HEARTBEAT_TOPIC, **over)
+
+
+def payments_heartbeats(at):
+    return [heartbeat(at, p) for p in range(3)]
+
+
+def test_both_sides_reached_needs_both_and_takes_the_older():
+    assert both_sides_reached(T0, None) is None
+    assert both_sides_reached(None, T0) is None
+    assert both_sides_reached(T0, T0 + timedelta(minutes=1)) == T0
+    assert both_sides_reached(T0 + timedelta(minutes=1), T0) == T0
+
+
+def test_quiet_bookings_side_holds_the_watermark_back(spark):
+    store, proc, clock = make_gated(spark)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+
+    # Payments heartbeats say T0 + 3m, but Debezium has only shown T0 + 1m:
+    # a cancellation of b1 committed after that could still be on its way.
+    clock.now = T0 + timedelta(minutes=3)
+    proc.process(batch(spark, [*payments_heartbeats(T0 + timedelta(minutes=3)),
+                               bookings_heartbeat(T0 + timedelta(minutes=1))]), 1)
+    assert proc.watermark == T0 + timedelta(minutes=1) - timedelta(seconds=30)
+    assert store.e == {}, "deadline is T0 + 2m; bookings have not provably reached it"
+
+    # Debezium catches up; now both sides are past the deadline.
+    proc.process(batch(spark, [bookings_heartbeat(T0 + timedelta(minutes=3), lsn=3)]), 2)
+    assert proc.watermark == T0 + timedelta(minutes=3) - timedelta(seconds=30)
+    assert exc(store, "b1")["MISSING_PAYMENT"]["status"] == "OPEN"
+    assert proc.last_stats["input_rows"] == 0 and proc.last_stats["bookings_heartbeats"] == 1
+
+
+def test_stalled_debezium_blocks_heartbeat_timeouts(spark):
+    store, proc, clock = make_gated(spark)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+    start = proc.watermark
+    # Ten minutes of payments heartbeats and nothing from Debezium.
+    for i in (3, 6, 10):
+        clock.now = T0 + timedelta(minutes=i)
+        proc.process(batch(spark, payments_heartbeats(clock.now)), i)
+    assert proc.watermark == start
+    assert store.e == {}, "without the bookings side, heartbeats alone must not time b1 out"
+
+
+def test_bookings_heartbeat_is_not_trusted_in_a_capped_batch(spark):
+    # 3 payments heartbeats + 1 bookings heartbeat = 4 rows = the cap. Spark may
+    # have left bookings changes older than that heartbeat unread.
+    store, proc, clock = make_gated(spark, max_offsets_per_trigger=4)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+    at = T0 + timedelta(minutes=3)
+    clock.now = at
+    proc.process(batch(spark, [*payments_heartbeats(at), bookings_heartbeat(at)]), 1)
+    assert proc.bookings_heartbeat is None
+    assert store.e == {}
+
+    # The next, uncapped batch carries a fresh heartbeat and is trusted.
+    proc.process(batch(spark, [bookings_heartbeat(at, lsn=3)]), 2)
+    assert proc.bookings_heartbeat == at
+    assert exc(store, "b1")["MISSING_PAYMENT"]["status"] == "OPEN"
+
+
+def test_bookings_heartbeat_ahead_of_our_clock_is_capped(spark):
+    store, proc, clock = make_gated(spark)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+    clock.now = T0 + timedelta(seconds=10)
+    far = T0 + timedelta(hours=1)
+    proc.process(batch(spark, [*payments_heartbeats(far), bookings_heartbeat(far)]), 1)
+    assert proc.watermark == clock.now - timedelta(seconds=30)
+    assert store.e == {}
+
+
+def test_bookings_heartbeats_are_not_data(spark):
+    store, proc, clock = make_gated(spark, compact_every_batches=1)
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", T0, lsn=1)]), 0)
+    at = T0 + timedelta(seconds=20)
+    clock.now = at
+    beats = [bookings_heartbeat(at),
+             # Debezium's own heartbeat record: its ts_ms is the connector's clock,
+             # not a point in the WAL, so it is never used.
+             ("__debezium-heartbeat.pg", {"ts_ms": 0}, at)]
+    proc.process(batch(spark, beats), 1)
+    assert proc.last_stats["input_rows"] == 0
+    assert store.bronze_rows == 1 and list(store.b) == ["b1"], "only b1's change from batch 0"
+    assert getattr(store, "maintenance_runs", 0) == 1, "only batch 0 counted"
+    assert proc.bookings_heartbeat == at
