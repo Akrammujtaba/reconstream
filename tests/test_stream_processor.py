@@ -540,3 +540,54 @@ def test_bookings_heartbeats_are_not_data(spark):
     assert store.bronze_rows == 1 and list(store.b) == ["b1"], "only b1's change from batch 0"
     assert getattr(store, "maintenance_runs", 0) == 1, "only batch 0 counted"
     assert proc.bookings_heartbeat == at
+
+
+def _flip(spark, proc, clock, store, minute, amount, lsn, batch_id):
+    """Edit b1's amount at T0 + `minute`; 10000 matches the capture, anything else doesn't."""
+    at = T0 + timedelta(minutes=minute)
+    clock.now = at
+    proc.process(batch(spark, [cdc("b1", "CONFIRMED", at, lsn=lsn, amount=amount)]), batch_id)
+    return exc(store, "b1").get("AMOUNT_MISMATCH")
+
+
+def test_flapping_exception_pages_once_inside_cooldown_and_again_after_it(spark):
+    store, proc, clock = make(spark, realert_cooldown_minutes=30)
+    proc.process(batch(spark, [
+        cdc("b1", "CONFIRMED", T0, lsn=1),
+        payment("e1", "b1", T0 + timedelta(seconds=5)),
+    ]), 0)
+    assert exc(store, "b1") == {}
+
+    # Amount edited back and forth: opens, resolves, re-opens 10 minutes later.
+    assert _flip(spark, proc, clock, store, 1, 12000, 2, 1)["status"] == "OPEN"
+    assert _flip(spark, proc, clock, store, 5, 10000, 3, 2)["status"] == "RESOLVED"
+    reopened = _flip(spark, proc, clock, store, 11, 12000, 4, 3)
+    assert reopened["status"] == "OPEN" and reopened["reopen_count"] == 1
+    assert len(store.alerts) == 1, "re-open 10 minutes after the last alert must not page"
+    assert reopened["last_alerted_at"].replace(tzinfo=timezone.utc) == T0 + timedelta(minutes=1)
+
+    # Every re-open is still counted, so the dashboard shows the flapping.
+    assert proc.metrics.totals["new_exceptions"] == 2
+    assert proc.metrics.totals["suppressed_realerts"] == 1
+    assert proc.metrics.changes_by_type[("AMOUNT_MISMATCH", "opened")] == 2
+
+    # Resolves again, then re-opens 31 minutes after the last alert: that one pages.
+    _flip(spark, proc, clock, store, 20, 10000, 5, 4)
+    again = _flip(spark, proc, clock, store, 32, 12000, 6, 5)
+    assert again["reopen_count"] == 2
+    assert [a["exception_type"] for a in store.alerts] == ["AMOUNT_MISMATCH"] * 2
+    assert again["last_alerted_at"].replace(tzinfo=timezone.utc) == T0 + timedelta(minutes=32)
+    assert proc.metrics.totals["suppressed_realerts"] == 1
+
+
+def test_without_cooldown_every_reopen_pages(spark):
+    store, proc, clock = make(spark)  # realert_cooldown_minutes defaults to 0
+    proc.process(batch(spark, [
+        cdc("b1", "CONFIRMED", T0, lsn=1),
+        payment("e1", "b1", T0 + timedelta(seconds=5)),
+    ]), 0)
+    _flip(spark, proc, clock, store, 1, 12000, 2, 1)
+    _flip(spark, proc, clock, store, 2, 10000, 3, 2)
+    _flip(spark, proc, clock, store, 3, 12000, 4, 3)
+    assert len(store.alerts) == 2
+    assert proc.metrics.totals["suppressed_realerts"] == 0

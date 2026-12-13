@@ -45,10 +45,13 @@ def run_batch(store, settings: Settings, start: date | None = None, end: date | 
             refund_tolerance_cents=settings.refund_tolerance_cents,
         )
         existing = store.exceptions().join(scope, "booking_id", "left_semi")
-        plan = plan_exception_changes(current, existing, scope, now, detected_by="batch").persist()
+        plan = plan_exception_changes(
+            current, existing, scope, now, detected_by="batch",
+            realert_cooldown=timedelta(minutes=settings.realert_cooldown_minutes),
+        ).persist()
         try:
-            counts = {(r["change"], r["alert"]): r["count"]
-                      for r in plan.groupBy("change", "alert").count().collect()}
+            counts = {(r["change"], r["opened"], r["alert"]): r["count"]
+                      for r in plan.groupBy("change", "opened", "alert").count().collect()}
             if counts:
                 store.merge_exceptions(plan)
                 store.publish_alerts(plan.where(F.col("alert")))
@@ -60,7 +63,9 @@ def run_batch(store, settings: Settings, start: date | None = None, end: date | 
 
     return {
         "bookings_evaluated": evaluated,
-        "new_exceptions": counts.get(("UPSERT", True), 0),
-        "still_open": counts.get(("UPSERT", False), 0),
-        "resolved": counts.get(("RESOLVE", False), 0),
+        "new_exceptions": (counts.get(("UPSERT", True, True), 0)
+                           + counts.get(("UPSERT", True, False), 0)),
+        "suppressed_realerts": counts.get(("UPSERT", True, False), 0),
+        "still_open": counts.get(("UPSERT", False, False), 0),
+        "resolved": counts.get(("RESOLVE", False, False), 0),
     }

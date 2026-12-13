@@ -99,6 +99,9 @@ class Settings:
     # watermark only as far as both this and the payments heartbeats have shown.
     # Empty means payments heartbeats alone (the default for Settings built in code).
     bookings_heartbeat_topic: str = ""
+    # A re-opened exception alerts again only if its last alert is at least this
+    # many minutes old. 0 alerts on every re-open (the behaviour before this setting).
+    realert_cooldown_minutes: int = 0
 
     def sla_for(self, currency: str | None) -> int:
         """SLA minutes for a currency, falling back to the global default."""
@@ -138,6 +141,10 @@ class Settings:
             # to go back to payments heartbeats only (e.g. a source without that table).
             bookings_heartbeat_topic=_env("BOOKINGS_HEARTBEAT_TOPIC",
                                           "pg.public.debezium_heartbeat").strip(),
+            # An amount edited back and forth re-opens the same exception every few
+            # batches; this stops each flip from paging. Default 0 keeps every re-open
+            # alerting, so measured results don't change unless someone opts in.
+            realert_cooldown_minutes=env_int("RECON_REALERT_COOLDOWN_MINUTES", "0", minimum=0),
         )
 
 

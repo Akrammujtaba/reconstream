@@ -25,7 +25,7 @@ class StreamMetrics:
     def push(self, batch: dict, open_by_type: dict[str, tuple[int, int]],
              changes_by_type: dict[tuple[str, str], int] | None = None) -> None:
         for key in ("bookings_events", "payment_events", "duplicate_deliveries",
-                    "new_exceptions", "resolved_exceptions"):
+                    "new_exceptions", "resolved_exceptions", "suppressed_realerts"):
             self.totals[key] += batch.get(key, 0)
         for key, n in (changes_by_type or {}).items():
             self.changes_by_type[key] += n

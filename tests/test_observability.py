@@ -23,8 +23,10 @@ ALERTS = ROOT / "infra/prometheus/alerts.yml"
 EXCEPTION_TYPES = ROOT / "dbt/seeds/reference/exception_types.csv"
 
 
-def row(change, alert, etype, count):
-    return {"change": change, "alert": alert, "exception_type": etype, "count": count}
+def row(change, opened, etype, count, alert=None):
+    # `alert` defaults to `opened`: only a re-open inside the cooldown differs.
+    return {"change": change, "opened": opened, "alert": opened if alert is None else alert,
+            "exception_type": etype, "count": count}
 
 
 def test_changes_by_type_counts_only_opens_and_resolves():
@@ -33,11 +35,13 @@ def test_changes_by_type_counts_only_opens_and_resolves():
         row("UPSERT", False, "MISSING_PAYMENT", 7),   # still open: not a change
         row("RESOLVE", False, "MISSING_PAYMENT", 2),
         row("UPSERT", True, "DUPLICATE_CHARGE", 1),
+        # Re-opened inside the re-alert cooldown: no page, but still an open.
+        row("UPSERT", True, "DUPLICATE_CHARGE", 2, alert=False),
     ]
     assert changes_by_type(stats) == {
         ("MISSING_PAYMENT", "opened"): 3,
         ("MISSING_PAYMENT", "resolved"): 2,
-        ("DUPLICATE_CHARGE", "opened"): 1,
+        ("DUPLICATE_CHARGE", "opened"): 3,
     }
     assert changes_by_type([]) == {}
 

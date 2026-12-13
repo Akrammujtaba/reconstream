@@ -8,7 +8,7 @@ paths can never disagree about what counts as an exception.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
@@ -275,29 +275,55 @@ def plan_exception_changes(
     scope_ids: DataFrame,
     evaluated_at: datetime,
     detected_by: str,
+    realert_cooldown: timedelta = timedelta(0),
 ) -> DataFrame:
     """Diff freshly computed exceptions against the stored ones.
 
     current    output of `reconcile` for the evaluated scope
     existing   rows already in gold.recon_exceptions (any status)
     scope_ids  booking_ids that were evaluated; only these may be auto-resolved
+    realert_cooldown
+               a re-opened exception alerts again only if its last alert is at least
+               this old; 0 (the default) alerts on every re-open
 
-    Returns one row per change with a `change` column (UPSERT or RESOLVE) and an
-    `alert` flag for exceptions that are new or re-opened.
+    Returns one row per change with a `change` column (UPSERT or RESOLVE), an
+    `opened` flag for exceptions that are new or re-opened, and an `alert` flag
+    for the opened ones that should page. `opened` drives reopen_count and the
+    metrics, `alert` only decides who gets woken up, so a flapping exception is
+    still fully counted even while its alerts are held back.
     """
+    if realert_cooldown < timedelta(0):
+        raise ValueError("realert_cooldown must be >= 0")
     ts = F.lit(evaluated_at).cast("timestamp")
-    prior = existing.select(
-        "exception_id", F.col("status").alias("prior_status")
+    # Rows written before last_alerted_at existed have no alert time; treat them as
+    # never alerted, so the first re-open after an upgrade still pages.
+    last_alerted = (
+        F.col("last_alerted_at") if "last_alerted_at" in existing.columns
+        else F.lit(None).cast("timestamp")
     )
+    prior = existing.select(
+        "exception_id", F.col("status").alias("prior_status"),
+        last_alerted.alias("prior_alerted_at"),
+    )
+    cooldown_edge = ts - F.expr(f"INTERVAL {int(realert_cooldown.total_seconds())} SECONDS")
 
     upserts = (
         current.join(prior, "exception_id", "left")
         .withColumn("change", F.lit("UPSERT"))
         .withColumn(
-            "alert",
+            "opened",
             F.col("prior_status").isNull() | (F.col("prior_status") == "RESOLVED"),
         )
-        .drop("prior_status")
+        .withColumn(
+            "alert",
+            F.col("opened")
+            & (
+                F.col("prior_status").isNull()
+                | F.col("prior_alerted_at").isNull()
+                | (F.col("prior_alerted_at") <= cooldown_edge)
+            ),
+        )
+        .drop("prior_status", "prior_alerted_at")
     )
 
     in_scope_open = existing.where(F.col("status") == "OPEN").join(
@@ -307,6 +333,7 @@ def plan_exception_changes(
         in_scope_open.join(current.select("exception_id"), "exception_id", "left_anti")
         .select(*EXCEPTION_COLUMNS)
         .withColumn("change", F.lit("RESOLVE"))
+        .withColumn("opened", F.lit(False))
         .withColumn("alert", F.lit(False))
     )
 

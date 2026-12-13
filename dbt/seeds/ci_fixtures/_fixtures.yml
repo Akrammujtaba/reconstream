@@ -34,3 +34,4 @@ seeds:
         last_evaluated_at: timestamp
         resolved_at: timestamp
         reopen_count: integer
+        last_alerted_at: timestamp

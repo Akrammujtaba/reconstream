@@ -22,7 +22,7 @@ EXCEPTIONS = (
     "expected_amount_cents long, actual_amount_cents long, amount_at_risk_cents long, "
     "booking_currency string, payment_currency string, payment_ids string, due_at timestamp, "
     "first_detected_at timestamp, last_seen_at timestamp, last_evaluated_at timestamp, "
-    "resolved_at timestamp, detected_by string, reopen_count int"
+    "resolved_at timestamp, detected_by string, reopen_count int, last_alerted_at timestamp"
 )
 
 _FIELDS = {
@@ -77,6 +77,7 @@ class MemoryStore:
             elif t is not None and s.change == "UPSERT":
                 t.update(
                     reopen_count=t["reopen_count"] + (1 if t["status"] == "RESOLVED" else 0),
+                    last_alerted_at=s.evaluated_at if s.alert else t["last_alerted_at"],
                     status="OPEN", resolved_at=None,
                     expected_amount_cents=s.expected_amount_cents,
                     actual_amount_cents=s.actual_amount_cents,
@@ -89,7 +90,8 @@ class MemoryStore:
                 row = {f: getattr(s, f, None) for f in _FIELDS["e"]}
                 row.update(status="OPEN", first_detected_at=s.evaluated_at,
                            last_seen_at=s.evaluated_at, last_evaluated_at=s.evaluated_at,
-                           resolved_at=None, reopen_count=0)
+                           resolved_at=None, reopen_count=0,
+                           last_alerted_at=s.evaluated_at if s.alert else None)
                 self.e[s.exception_id] = row
 
     def file_stats(self):

@@ -13,6 +13,8 @@ Each micro-batch:
        - bookings whose SLA deadline fell between the previous and the new watermark
      so the work per batch tracks batch size, not table size
   5. merges the resulting changes into gold, alerts on new or re-opened ones
+     (a re-open inside RECON_REALERT_COOLDOWN_MINUTES of the last alert is
+     recorded and counted, but does not page again)
   6. records how many data and delete files the MERGEs added, and compacts
      once delete files pile up on any table (or every N batches as a fallback),
      so reads don't slow down as the tables grow
@@ -127,12 +129,13 @@ def changes_by_type(plan_stats) -> dict[tuple[str, str], int]:
     type is piling up: a steady stream of MISSING_PAYMENT that later resolves is
     normal late-payment noise, while DUPLICATE_CHARGE opening with nothing
     resolving is money that needs a human. "Opened" means the same as
-    `new_exceptions` (new or re-opened, i.e. alerted); an UPSERT of an already
-    open exception is not a change and is not counted.
+    `new_exceptions` (new or re-opened, whether or not the re-alert cooldown
+    held its alert back); an UPSERT of an already open exception is not a
+    change and is not counted.
     """
     out: dict[tuple[str, str], int] = {}
     for r in plan_stats:
-        if r["change"] == "UPSERT" and r["alert"]:
+        if r["change"] == "UPSERT" and r["opened"]:
             change = "opened"
         elif r["change"] == "RESOLVE":
             change = "resolved"
@@ -392,7 +395,7 @@ class StreamProcessor:
             if evaluated == 0:
                 self.evaluated_through = self.watermark
                 return {"evaluated_bookings": 0, "new_exceptions": 0, "resolved_exceptions": 0,
-                        "changes_by_type": {}}
+                        "suppressed_realerts": 0, "changes_by_type": {}}
 
             current = reconcile(
                 bookings.join(scope, "booking_id", "left_semi"),
@@ -405,10 +408,13 @@ class StreamProcessor:
             )
             existing = self.store.exceptions().join(scope, "booking_id", "left_semi")
             plan = plan_exception_changes(
-                current, existing, scope, evaluated_at=self.clock(), detected_by="stream"
+                current, existing, scope, evaluated_at=self.clock(), detected_by="stream",
+                realert_cooldown=timedelta(minutes=s.realert_cooldown_minutes),
             ).persist()
             try:
-                plan_stats = plan.groupBy("change", "alert", "exception_type").count().collect()
+                plan_stats = (
+                    plan.groupBy("change", "opened", "alert", "exception_type").count().collect()
+                )
                 if plan_stats:
                     self.store.merge_exceptions(plan)
                     alerts = plan.where(F.col("alert"))
@@ -423,10 +429,12 @@ class StreamProcessor:
             scope.unpersist()
 
         self.evaluated_through = self.watermark
-        new = sum(r["count"] for r in plan_stats if r["change"] == "UPSERT" and r["alert"])
+        opened = [r for r in plan_stats if r["change"] == "UPSERT" and r["opened"]]
+        new = sum(r["count"] for r in opened)
+        suppressed = sum(r["count"] for r in opened if not r["alert"])
         resolved = sum(r["count"] for r in plan_stats if r["change"] == "RESOLVE")
         return {"evaluated_bookings": evaluated, "new_exceptions": new,
-                "resolved_exceptions": resolved,
+                "resolved_exceptions": resolved, "suppressed_realerts": suppressed,
                 "changes_by_type": changes_by_type(plan_stats)}
 
     def _record_file_growth(self, stats: dict) -> None:

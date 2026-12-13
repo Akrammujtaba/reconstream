@@ -257,3 +257,55 @@ def test_plan_reopened_exception_alerts(spark, missing_b1):
     scope = spark.createDataFrame([("b1",)], "booking_id string")
     plan = R.plan_exception_changes(missing_b1, existing, scope, T0, "batch").collect()
     assert [(r.change, r.alert) for r in plan] == [("UPSERT", True)]
+
+
+def _alerted_row(exc, status, last_alerted_at):
+    return (*_existing_row(exc, status), last_alerted_at)
+
+
+ALERTED_SCHEMA = EXISTING_SCHEMA + ", last_alerted_at timestamp"
+
+
+@pytest.mark.parametrize(
+    ("alerted_minutes_ago", "should_alert"),
+    [(29, False), (30, True), (45, True)],
+)
+def test_plan_reopen_alerts_only_after_cooldown(spark, missing_b1, alerted_minutes_ago, should_alert):
+    # A flapping exception re-opens inside the cooldown: it is still an UPSERT that
+    # opens (so reopen_count and the metrics see it), it just doesn't page again.
+    existing = spark.createDataFrame(
+        [_alerted_row(missing_b1.first(), "RESOLVED", T0 - timedelta(minutes=alerted_minutes_ago))],
+        ALERTED_SCHEMA,
+    )
+    scope = spark.createDataFrame([("b1",)], "booking_id string")
+    plan = R.plan_exception_changes(missing_b1, existing, scope, T0, "stream",
+                                    realert_cooldown=timedelta(minutes=30)).collect()
+    assert [(r.change, r.opened, r.alert) for r in plan] == [("UPSERT", True, should_alert)]
+
+
+def test_plan_reopen_without_alert_time_still_alerts(spark, missing_b1):
+    # Rows written before last_alerted_at existed come back NULL; paging once too
+    # often after an upgrade is better than staying silent on a real re-open.
+    existing = spark.createDataFrame(
+        [_alerted_row(missing_b1.first(), "RESOLVED", None)], ALERTED_SCHEMA
+    )
+    scope = spark.createDataFrame([("b1",)], "booking_id string")
+    plan = R.plan_exception_changes(missing_b1, existing, scope, T0, "stream",
+                                    realert_cooldown=timedelta(minutes=30)).collect()
+    assert [(r.opened, r.alert) for r in plan] == [(True, True)]
+
+
+def test_plan_cooldown_never_holds_back_a_brand_new_exception(spark, missing_b1):
+    existing = spark.createDataFrame([], ALERTED_SCHEMA)
+    scope = spark.createDataFrame([("b1",)], "booking_id string")
+    plan = R.plan_exception_changes(missing_b1, existing, scope, T0, "stream",
+                                    realert_cooldown=timedelta(days=1)).collect()
+    assert [(r.opened, r.alert) for r in plan] == [(True, True)]
+
+
+def test_plan_rejects_negative_cooldown(spark, missing_b1):
+    existing = spark.createDataFrame([], ALERTED_SCHEMA)
+    scope = spark.createDataFrame([("b1",)], "booking_id string")
+    with pytest.raises(ValueError, match="realert_cooldown"):
+        R.plan_exception_changes(missing_b1, existing, scope, T0, "stream",
+                                 realert_cooldown=timedelta(minutes=-1))

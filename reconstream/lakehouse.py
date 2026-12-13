@@ -100,7 +100,7 @@ def merge_exceptions(changes: DataFrame, table: str) -> None:
     """Apply the plan from reconcile.plan_exception_changes."""
     view = "_src_exception_changes"
     changes.select(
-        *EXCEPTION_COLUMNS, "change", "evaluated_at", "detected_by"
+        *EXCEPTION_COLUMNS, "change", "alert", "evaluated_at", "detected_by"
     ).createOrReplaceTempView(view)
     changes.sparkSession.sql(
         f"""
@@ -113,6 +113,7 @@ def merge_exceptions(changes: DataFrame, table: str) -> None:
             t.last_evaluated_at = s.evaluated_at
         WHEN MATCHED AND s.change = 'UPSERT' THEN UPDATE SET
             t.reopen_count = t.reopen_count + CASE WHEN t.status = 'RESOLVED' THEN 1 ELSE 0 END,
+            t.last_alerted_at = CASE WHEN s.alert THEN s.evaluated_at ELSE t.last_alerted_at END,
             t.status = 'OPEN',
             t.resolved_at = NULL,
             t.expected_amount_cents = s.expected_amount_cents,
@@ -127,12 +128,13 @@ def merge_exceptions(changes: DataFrame, table: str) -> None:
             exception_id, booking_id, exception_type, status, expected_amount_cents,
             actual_amount_cents, amount_at_risk_cents, booking_currency, payment_currency,
             payment_ids, due_at, first_detected_at, last_seen_at, last_evaluated_at,
-            resolved_at, detected_by, reopen_count
+            resolved_at, detected_by, reopen_count, last_alerted_at
         ) VALUES (
             s.exception_id, s.booking_id, s.exception_type, 'OPEN', s.expected_amount_cents,
             s.actual_amount_cents, s.amount_at_risk_cents, s.booking_currency,
             s.payment_currency, s.payment_ids, s.due_at, s.evaluated_at, s.evaluated_at,
-            s.evaluated_at, NULL, s.detected_by, 0
+            s.evaluated_at, NULL, s.detected_by, 0,
+            CASE WHEN s.alert THEN s.evaluated_at END
         )
         """
     )

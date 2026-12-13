@@ -34,7 +34,7 @@ The data makes this harder than it looks. Payment providers deliver webhooks **m
 | `REFUND_MISMATCH` | Cancelled booking not fully refunded | After the SLA passes (event time) |
 | `ORPHAN_PAYMENT` | Capture for a booking that doesn't exist | After the SLA passes (event time) |
 
-Exceptions have a lifecycle. If a late payment arrives, the matching `MISSING_PAYMENT` **resolves itself**. If the problem comes back, the exception **re-opens** and alerts again.
+Exceptions have a lifecycle. If a late payment arrives, the matching `MISSING_PAYMENT` **resolves itself**. If the problem comes back, the exception **re-opens** and alerts again (unless it already alerted within `RECON_REALERT_COOLDOWN_MINUTES`, default 0, so a flapping exception doesn't page on every flip).
 
 ## Architecture
 

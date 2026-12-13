@@ -65,7 +65,8 @@ def test_second_run_applies_new_and_changed_exceptions(project):
     # A brand-new exception.
     sql(db, f"insert into {gold} select 'x6', 'bk_new', 'AMOUNT_MISMATCH', 'OPEN', 5000, 4000, 1000, "
             f"'USD', 'USD', 'pay_20', timestamp '2026-01-02 03:01:00', timestamp '2026-01-02 03:06:00', "
-            f"timestamp '2026-01-02 03:06:00', timestamp '2026-01-02 03:06:00', null, 'stream', 0")
+            f"timestamp '2026-01-02 03:06:00', timestamp '2026-01-02 03:06:00', null, 'stream', 0, "
+            f"timestamp '2026-01-02 03:06:00'")
     # A late committer: stamped before the current max, committed after it.
     sql(db, f"update {gold} set payment_ids = 'pay_2,pay_3,pay_4', "
             f"last_evaluated_at = timestamp '2026-01-02 02:30:00' where exception_id = 'x1'")
